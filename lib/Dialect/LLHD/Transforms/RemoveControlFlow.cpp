@@ -16,6 +16,7 @@
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Support/Debug.h"
+#include <functional>
 
 #define DEBUG_TYPE "llhd-remove-control-flow"
 
@@ -168,6 +169,9 @@ struct CFRemover {
   SmallVector<Block *> sortedBlocks;
   /// The dominance information for the region.
   DominanceInfo domInfo;
+  /// The post-dominance information for the region (used to prove a value is
+  /// invariant across a dominated sub-region when merging block arguments).
+  PostDominanceInfo postDomInfo;
 };
 } // namespace
 
@@ -179,14 +183,18 @@ void CFRemover::run() {
   // detect a control flow cycle. Also take note of all YieldOps, such that we
   // can combine them into a single yield block later.
   SmallVector<YieldOp, 2> yieldOps;
+  SmallVector<WaitOp, 2> waitOps;
   SmallPtrSet<Block *, 8> visitedBlocks, ipoSet;
   for (auto &block : region) {
     for (auto *ipoBlock : llvm::inverse_post_order_ext(&block, ipoSet)) {
       if (!llvm::all_of(ipoBlock->getPredecessors(), [&](auto *pred) {
-            return visitedBlocks.contains(pred);
+            return visitedBlocks.contains(pred) || ipoBlock->getTerminator()->hasTrait<OpTrait::IsTerminator>() && isa<WaitOp>(ipoBlock->getTerminator());
           })) {
-        LLVM_DEBUG(llvm::dbgs() << "- Loop detected, giving up\n");
-        return;
+        // Wait block can have backedges from predecessors (the loop)
+        if (!isa<WaitOp>(ipoBlock->getTerminator())) {
+          LLVM_DEBUG(llvm::dbgs() << "- Loop detected, giving up\n");
+          return;
+        }
       }
       visitedBlocks.insert(ipoBlock);
       sortedBlocks.push_back(ipoBlock);
@@ -201,7 +209,7 @@ void CFRemover::run() {
     }
 
     // Check that we know what to do with all terminators.
-    if (!isa<YieldOp, cf::BranchOp, cf::CondBranchOp>(block.getTerminator())) {
+    if (!isa<YieldOp, WaitOp, cf::BranchOp, cf::CondBranchOp>(block.getTerminator())) {
       LLVM_DEBUG(llvm::dbgs()
                  << "- Has unsupported terminator "
                  << block.getTerminator()->getName() << ", giving up\n");
@@ -211,6 +219,8 @@ void CFRemover::run() {
     // Keep track of yield ops.
     if (auto yieldOp = dyn_cast<YieldOp>(block.getTerminator()))
       yieldOps.push_back(yieldOp);
+    else if (auto waitOp = dyn_cast<WaitOp>(block.getTerminator()))
+      waitOps.push_back(waitOp);
   }
 
   // If there are multiple yield ops, factor them out into a single yield block.
@@ -273,79 +283,201 @@ void CFRemover::run() {
     });
 
     OpBuilder builder(entryBlock->getTerminator());
-    SmallVector<Value> mergedArgs;
+
+    // Collect one contribution per unique, reachable predecessor: the operand
+    // vector it forwards into `block` and the boolean decision under which
+    // control reaches `block` through it.
+    struct PredContribution {
+      Block *pred;
+      SmallVector<Value> args;
+      Condition decision;
+    };
+    SmallVector<PredContribution> contribs;
     SmallPtrSet<Block *, 4> seenPreds;
     for (auto *pred : reachablePreds) {
       // A block may be listed multiple times in the predecessors.
       if (!seenPreds.insert(pred).second)
         continue;
-
       // Only consider values coming from reachable predecessors.
       if (!domInfo.isReachableFromEntry(pred))
         continue;
 
-      // Helper function to create a multiplexer between the current
-      // `mergedArgs` and a new set of `args`, where the new args are picked if
-      // `cond` is true and control flows from `domBlock` to `pred`. The
-      // condition may be null, in which case the mux will directly use the
-      // branch decisions that lead from `domBlock` to `pred`.
-      auto mergeArgs = [&](ValueRange args, Condition cond, bool invCond) {
-        if (mergedArgs.empty()) {
-          mergedArgs = args;
-          return;
-        }
-        auto decision = getBranchDecisionsFromDominatorToTarget(
-            builder, domBlock, pred, decisionCache);
-        if (cond) {
-          if (invCond)
-            cond = cond.inverted(builder);
-          decision = decision.andWith(cond, builder);
-        }
-        for (auto [mergedArg, arg] : llvm::zip(mergedArgs, args)) {
-          if (decision.isTrue())
-            mergedArg = arg;
-          else if (decision.isFalse())
-            continue;
-          else
-            mergedArg = builder.createOrFold<comb::MuxOp>(
-                arg.getLoc(), decision.materialize(builder, arg.getLoc()), arg,
-                mergedArg);
-        }
-      };
-
-      // Handle the different terminators that we support.
+      Condition predDecision = getBranchDecisionsFromDominatorToTarget(
+          builder, domBlock, pred, decisionCache);
       if (auto condBrOp = dyn_cast<cf::CondBranchOp>(pred->getTerminator())) {
         if (condBrOp.getTrueDest() == condBrOp.getFalseDest()) {
-          // Both destinations lead to the current block. Insert a mux to
-          // collapse the destination operands and then treat this as an
-          // unconditional branch to the current block.
-          LLVM_DEBUG(llvm::dbgs() << "  - Both from " << condBrOp << "\n");
-          SmallVector<Value> mergedOperands;
-          mergedOperands.reserve(block->getNumArguments());
+          // Both destinations lead to `block`: collapse the operand pair with a
+          // mux on the branch condition; the edge decision is just predDecision.
+          SmallVector<Value> merged;
+          merged.reserve(block->getNumArguments());
           for (auto [trueArg, falseArg] :
                llvm::zip(condBrOp.getTrueDestOperands(),
-                         condBrOp.getFalseDestOperands())) {
-            mergedOperands.push_back(builder.createOrFold<comb::MuxOp>(
+                         condBrOp.getFalseDestOperands()))
+            merged.push_back(builder.createOrFold<comb::MuxOp>(
                 trueArg.getLoc(), condBrOp.getCondition(), trueArg, falseArg));
-          }
-          mergeArgs(mergedOperands, Value{}, false);
+          contribs.push_back({pred, std::move(merged), predDecision});
         } else if (condBrOp.getTrueDest() == block) {
-          // The branch leads to the current block if the condition is true.
-          LLVM_DEBUG(llvm::dbgs() << "  - True from " << condBrOp << "\n");
-          mergeArgs(condBrOp.getTrueDestOperands(), condBrOp.getCondition(),
-                    false);
+          Condition cond(condBrOp.getCondition());
+          contribs.push_back(
+              {pred, SmallVector<Value>(condBrOp.getTrueDestOperands()),
+               cond.andWith(predDecision, builder)});
         } else {
-          // The branch leads to the current block if the condition is false.
-          LLVM_DEBUG(llvm::dbgs() << "  - False from " << condBrOp << "\n");
-          mergeArgs(condBrOp.getFalseDestOperands(), condBrOp.getCondition(),
-                    true);
+          Condition cond = Condition(condBrOp.getCondition()).inverted(builder);
+          contribs.push_back(
+              {pred, SmallVector<Value>(condBrOp.getFalseDestOperands()),
+               cond.andWith(predDecision, builder)});
         }
       } else {
         auto brOp = cast<cf::BranchOp>(pred->getTerminator());
-        LLVM_DEBUG(llvm::dbgs() << "  - From " << brOp << "\n");
-        mergeArgs(brOp.getDestOperands(), Value{}, false);
+        contribs.push_back(
+            {pred, SmallVector<Value>(brOp.getDestOperands()), predDecision});
       }
     }
+
+    // The set of predecessors that actually contribute, for the validity check.
+    SmallPtrSet<Block *, 4> contribPreds;
+    for (auto &c : contribs)
+      contribPreds.insert(c.pred);
+
+    // Reach condition for a group of predecessors that all forward the same
+    // value. Predecessors that forward the SAME value are merged with a single
+    // select taken from the reach of the nearest common dominator of the group
+    // whenever that is provably equivalent: the join must post-dominate the NCD
+    // (every path out of the NCD reaches the join) and every join-predecessor
+    // reachable from the NCD must be in the group (so reach(NCD) == OR(member
+    // decisions)). This collapses control-flow decisions an invariant value does
+    // not actually depend on -- e.g. a struct field assigned a constant at a
+    // state's entry that merely flows through the inner branches -- instead of
+    // OR-ing the per-leaf path conditions (which a boolean simplifier generally
+    // cannot refold), eliminating false combinational dependencies/loops.
+    // A `site` is valid for a group if the join post-dominates it (every path out
+    // of the site reaches the join) and every join-predecessor reachable from it
+    // is in the group -- then reach(site) counts exactly this group's paths
+    // through the site, with the inner (irrelevant) decisions dropped.
+    auto isValidSite = [&](Block *site,
+                           const SmallPtrSetImpl<Block *> &groupPreds) -> bool {
+      if (!postDomInfo.postDominates(block, site))
+        return false;
+      SmallPtrSet<Block *, 16> visited;
+      SmallVector<Block *> worklist{site};
+      visited.insert(site);
+      while (!worklist.empty()) {
+        Block *b = worklist.pop_back_val();
+        for (Block *succ : b->getSuccessors()) {
+          if (succ == block) {
+            if (contribPreds.contains(b) && !groupPreds.contains(b))
+              return false;
+            continue;
+          }
+          if (visited.insert(succ).second)
+            worklist.push_back(succ);
+        }
+      }
+      return true;
+    };
+
+    auto groupReach = [&](ArrayRef<PredContribution *> members) -> Condition {
+      SmallPtrSet<Block *, 4> groupPreds;
+      for (auto *m : members)
+        groupPreds.insert(m->pred);
+      // For each member, climb the dominator tree to the highest block that is
+      // still a valid site. Distinct sites are the maximal sub-regions over which
+      // the forwarded value is invariant (e.g. one per state that assigns the
+      // same constant); the group's reach is the OR of their reaches, dropping
+      // the inner control-flow decisions the value does not depend on. A member
+      // whose own predecessor is not a valid site contributes its exact per-edge
+      // decision instead (sound fallback, no optimization).
+      SmallPtrSet<Block *, 4> sites;
+      Condition c(false);
+      for (auto *m : members) {
+        Block *site = m->pred;
+        if (!isValidSite(site, groupPreds)) {
+          c = c.orWith(m->decision, builder);
+          continue;
+        }
+        while (auto *node = domInfo.getNode(site)) {
+          auto *idomNode = node->getIDom();
+          if (!idomNode)
+            break;
+          Block *idom = idomNode->getBlock();
+          if (idom == domBlock || !isValidSite(idom, groupPreds))
+            break;
+          site = idom;
+        }
+        sites.insert(site);
+      }
+      for (Block *site : sites)
+        c = c.orWith(getBranchDecisionsFromDominatorToTarget(
+                         builder, domBlock, site, decisionCache),
+                     builder);
+      return c;
+    };
+
+    // Merge a "column" of per-predecessor forwarded values (parallel to
+    // `contribs`) into one value. STRUCT columns are split and merged field by
+    // field, so a struct field that is invariant across a sub-region (e.g. a
+    // fetch-request bit assigned a constant at a state's entry) collapses to its
+    // dominating reach even when the surrounding struct as a whole differs --
+    // whole-struct merging would otherwise make that field falsely depend on the
+    // inner branches (and thus on fed-back inputs, creating false comb loops).
+    std::function<Value(ArrayRef<Value>)> mergeColumn =
+        [&](ArrayRef<Value> vals) -> Value {
+      if (auto structTy = dyn_cast<hw::StructType>(vals.front().getType())) {
+        SmallVector<Value> fields;
+        for (auto element : structTy.getElements()) {
+          SmallVector<Value> fieldVals;
+          fieldVals.reserve(vals.size());
+          for (Value v : vals)
+            fieldVals.push_back(builder.createOrFold<hw::StructExtractOp>(
+                v.getLoc(), v, element.name));
+          fields.push_back(mergeColumn(fieldVals));
+        }
+        return builder.createOrFold<hw::StructCreateOp>(vals.front().getLoc(),
+                                                        structTy, fields);
+      }
+      // Scalar (or aggregate we don't split): group predecessors by forwarded
+      // value, then select each group with its grouped reach. The first group is
+      // the default (innermost); the groups partition control flow so the
+      // remaining (mutually exclusive) reach conditions are correct.
+      SmallVector<Value> groupVals;
+      SmallVector<SmallVector<PredContribution *>> groupMembers;
+      for (unsigned i = 0; i < vals.size(); ++i) {
+        auto *it = llvm::find(groupVals, vals[i]);
+        if (it == groupVals.end()) {
+          groupVals.push_back(vals[i]);
+          groupMembers.push_back({&contribs[i]});
+        } else {
+          groupMembers[it - groupVals.begin()].push_back(&contribs[i]);
+        }
+      }
+      Value result = groupVals.front();
+      for (unsigned g = 1; g < groupVals.size(); ++g) {
+        Condition reach = groupReach(groupMembers[g]);
+        if (reach.isTrue())
+          result = groupVals[g];
+        else if (reach.isFalse())
+          continue;
+        else
+          result = builder.createOrFold<comb::MuxOp>(
+              groupVals[g].getLoc(),
+              reach.materialize(builder, groupVals[g].getLoc()), groupVals[g],
+              result);
+      }
+      return result;
+    };
+
+    SmallVector<Value> mergedArgs;
+    unsigned numArgs = block->getNumArguments();
+    if (!contribs.empty()) {
+      for (unsigned argIdx = 0; argIdx < numArgs; ++argIdx) {
+        SmallVector<Value> col;
+        col.reserve(contribs.size());
+        for (auto &c : contribs)
+          col.push_back(c.args[argIdx]);
+        mergedArgs.push_back(mergeColumn(col));
+      }
+    }
+
     for (auto [blockArg, mergedArg] :
          llvm::zip(block->getArguments(), mergedArgs))
       blockArg.replaceAllUsesWith(mergedArg);
@@ -389,5 +521,7 @@ struct RemoveControlFlowPass
 
 void RemoveControlFlowPass::runOnOperation() {
   for (auto op : getOperation().getOps<CombinationalOp>())
+    CFRemover(op.getBody()).run();
+  for (auto op : getOperation().getOps<ProcessOp>())
     CFRemover(op.getBody()).run();
 }
