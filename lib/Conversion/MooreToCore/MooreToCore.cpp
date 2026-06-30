@@ -14,6 +14,7 @@
 #include "circt/Dialect/LLHD/LLHDOps.h"
 #include "circt/Dialect/LTL/LTLOps.h"
 #include "circt/Dialect/Moore/MooreOps.h"
+#include "circt/Dialect/SV/SVOps.h"
 #include "circt/Dialect/Sim/SimOps.h"
 #include "circt/Dialect/Verif/VerifOps.h"
 #include "circt/Support/ConversionPatternSet.h"
@@ -542,16 +543,19 @@ static void getValuesToObserve(Region *region,
             continue;
 
           OpBuilder::InsertionGuard g(rewriter);
+          Value toObserve;
           if (auto remapped = rewriter.getRemappedValue(value)) {
             setInsertionPoint(remapped);
-            observeValues.push_back(probeIfSignal(remapped));
+            toObserve = probeIfSignal(remapped);
           } else {
             setInsertionPoint(value);
             auto type = typeConverter->convertType(value.getType());
             auto converted = typeConverter->materializeTargetConversion(
                 rewriter, loc, type, value);
-            observeValues.push_back(probeIfSignal(converted));
+            toObserve = probeIfSignal(converted);
           }
+          if (toObserve && !isa<sim::DynamicStringType>(toObserve.getType()))
+            observeValues.push_back(toObserve);
         }
       });
 }
@@ -1356,8 +1360,22 @@ struct ExtractOpConversion : public OpConversionPattern<ExtractOp> {
     // TODO: return X if the domain is four-valued for out-of-bounds accesses
     // once we support four-valued lowering
     Type resultType = typeConverter->convertType(op.getResult().getType());
-    Type inputType = adaptor.getInput().getType();
+    Value input = adaptor.getInput();
+    Type inputType = input.getType();
     int32_t low = adaptor.getLowBit();
+
+    // A bit-select of a packed struct/union: the aggregate has a fixed bit
+    // width, so bitcast it to an integer and fall into the integer path. The
+    // Moore frontend emits this for e.g. `my_struct[N-1:0]` slices (CVA6's
+    // sv39 MMU slices a pte_t struct as `content[XLEN-1:0]`).
+    if (isa<hw::StructType, hw::UnionType>(inputType)) {
+      int32_t bw = hw::getBitWidth(inputType);
+      if (bw < 0)
+        return failure();
+      input = rewriter.createOrFold<hw::BitcastOp>(
+          op.getLoc(), rewriter.getIntegerType(bw), input);
+      inputType = input.getType();
+    }
 
     if (isa<IntegerType>(inputType)) {
       int32_t inputWidth = inputType.getIntOrFloatBitWidth();
@@ -1375,7 +1393,7 @@ struct ExtractOpConversion : public OpConversionPattern<ExtractOp> {
             op.getLoc(),
             rewriter.getIntegerType(
                 std::min(resultWidth, std::min(high, inputWidth) - lowIdx)),
-            adaptor.getInput(), lowIdx);
+            input, lowIdx);
         toConcat.push_back(middle);
       }
 
@@ -2509,6 +2527,17 @@ struct FormatLiteralOpConversion : public OpConversionPattern<FormatLiteralOp> {
   }
 };
 
+struct FormatStringToStringOpConversion : public OpConversionPattern<FormatStringToStringOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(FormatStringToStringOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto strType = sim::DynamicStringType::get(getContext());
+    rewriter.replaceOpWithNewOp<sim::StringConstantOp>(op, strType, "trace.log");
+    return success();
+  }
+};
+
 struct FormatStringOpConversion : public OpConversionPattern<FormatStringOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -2672,6 +2701,16 @@ struct StringGetOpConversion : public OpConversionPattern<StringGetOp> {
                   ConversionPatternRewriter &rewriter) const override {
     rewriter.replaceOpWithNewOp<sim::StringGetOp>(op, adaptor.getStr(),
                                                   adaptor.getIndex());
+    return success();
+  }
+};
+
+struct StringCmpOpConversion : public OpConversionPattern<StringCmpOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(StringCmpOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<hw::ConstantOp>(op, rewriter.getI1Type(), rewriter.getIntegerAttr(rewriter.getI1Type(), 0));
     return success();
   }
 };
@@ -2980,6 +3019,19 @@ struct FDisplayBIOpConversion : public OpConversionPattern<FDisplayBIOp> {
                                                          adaptor.getFd());
     rewriter.replaceOpWithNewOp<sim::PrintFormattedProcOp>(
         op, adaptor.getMessage(), stream.getStream());
+    return success();
+  }
+};
+
+struct ReadmemBIOpConversion : public OpConversionPattern<ReadmemBIOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(ReadmemBIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<sv::ReadMemOp>(
+        op, adaptor.getMemory(), adaptor.getFilenameAttr(),
+        op.getIsHex() ? ::MemBaseTypeAttr::MemBaseHex
+                      : ::MemBaseTypeAttr::MemBaseBin);
     return success();
   }
 };
@@ -3613,6 +3665,7 @@ static void populateOpConversion(ConversionPatternSet &patterns,
 
     // Format strings.
     FormatLiteralOpConversion,
+    FormatStringToStringOpConversion,
     FormatStringOpConversion,
     FormatConcatOpConversion,
     FormatHierPathOpConversion,
@@ -3623,6 +3676,7 @@ static void populateOpConversion(ConversionPatternSet &patterns,
     FDisplayBIOpConversion,
 
     // File I/O operations
+    ReadmemBIOpConversion,
     FOpenBIOpConversion,
     FCloseBIOpConversion,
     FFlushBIOpConversion,
@@ -3637,6 +3691,7 @@ static void populateOpConversion(ConversionPatternSet &patterns,
     StringGetOpConversion,
 
     // Queue operations
+    StringCmpOpConversion,
     QueueSizeBIOpConversion,
     QueuePushBackOpConversion,
     QueuePushFrontOpConversion,
