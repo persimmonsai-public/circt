@@ -420,9 +420,17 @@ void CFRemover::run() {
     // dominating reach even when the surrounding struct as a whole differs --
     // whole-struct merging would otherwise make that field falsely depend on the
     // inner branches (and thus on fed-back inputs, creating false comb loops).
+    // Struct field-splitting (piece 3) is correct on every regression fixture and
+    // eliminates the icache areq_o.fetch_req false dependency, but currently
+    // regresses the full cva6 boot (a correctness edge case the fixtures do not
+    // cover -- see status_and_plan UPDATE 17/18). Keep it behind RCF_FIELDSPLIT
+    // until that is root-caused; the value-grouping + multi-site reach below
+    // (pieces 1-2) are on by default and safe.
+    static const bool doFieldSplit = std::getenv("RCF_FIELDSPLIT") != nullptr;
     std::function<Value(ArrayRef<Value>)> mergeColumn =
         [&](ArrayRef<Value> vals) -> Value {
-      if (auto structTy = dyn_cast<hw::StructType>(vals.front().getType())) {
+      if (auto structTy = dyn_cast<hw::StructType>(vals.front().getType());
+          structTy && doFieldSplit) {
         SmallVector<Value> fields;
         for (auto element : structTy.getElements()) {
           SmallVector<Value> fieldVals;
