@@ -1,0 +1,42 @@
+From f20e9891565030b78ddce3c4a3b7e89295a2bb9c Mon Sep 17 00:00:00 2001
+From: Eugene Feinberg <uge@persimmons.ai>
+Date: Tue, 1 Dec 2026 12:33:22 -0800
+Subject: [PATCH] Keyed assignment patterns: build fixed-array elements left to
+ right
+
+StructuredAssignmentPatternExpression::forFixedArray built the element list
+from range.lower() to range.upper(), but every consumer (evalImpl's concat,
+positional patterns, circt ImportVerilog) reads it left to right. For a
+descending range ([3:0]) an index-keyed pattern was mirrored: '{3: a, 0: b}
+put a at index 0. Walk range.left -> range.right instead. Ascending ranges
+and unpacked [N] arrays were already correct.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JgsGAEqvbAEYyr5tio5BU1
+---
+ source/ast/expressions/AssignmentExpressions.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/source/ast/expressions/AssignmentExpressions.cpp b/source/ast/expressions/AssignmentExpressions.cpp
+index ce6e371c6..3a10972df 100644
+--- a/source/ast/expressions/AssignmentExpressions.cpp
++++ b/source/ast/expressions/AssignmentExpressions.cpp
+@@ -1490,7 +1490,14 @@ Expression& StructuredAssignmentPatternExpression::forFixedArray(
+     std::optional<const Expression*> cachedVal;
+     auto arrayRange = type.getFixedRange();
+ 
+-    for (int32_t i = arrayRange.lower(); i <= arrayRange.upper(); i++) {
++    // The element list is in left-to-right order (as for a positional pattern and as
++    // evalImpl and the consumers read it): for a descending range [hi:lo] the first
++    // element is index hi, not lo. Walking lower..upper mirrored index-keyed patterns
++    // on descending arrays ('{3: a, 0: b} for [3:0] put a at index 0).
++    const int32_t step = arrayRange.left >= arrayRange.right ? -1 : 1;
++    const int64_t count = int64_t(arrayRange.upper()) - arrayRange.lower() + 1;
++    for (int64_t k = 0; k < count; k++) {
++        const int32_t i = int32_t(arrayRange.left + k * step);
+         // If we already have a setter for this index we don't have to do anything else.
+         if (auto it = indexMap.find(i); it != indexMap.end()) {
+             elements.push_back(it->second);
+-- 
+2.53.0
+
