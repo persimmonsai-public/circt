@@ -1172,8 +1172,19 @@ struct VariableOpConversion : public OpConversionPattern<VariableOp> {
         return failure();
     }
 
-    rewriter.replaceOpWithNewOp<llhd::SignalOp>(op, resultType,
-                                                op.getNameAttr(), init);
+    // v80: mark signals whose init operand is the IEEE 1800 time-0 value: a
+    // declaration initializer, or the 0 default of a two-valued type. The
+    // zero this pattern substitutes for an uninitialised four-valued variable
+    // is NOT its time-0 value (that is X); downstream (sv2simir) keeps X for
+    // unmarked signals.
+    bool initIsReal = static_cast<bool>(adaptor.getInitial());
+    if (!initIsReal)
+      if (auto ref = dyn_cast<RefType>(op.getResult().getType()))
+        initIsReal = ref.getNestedType().getDomain() == Domain::TwoValued;
+    auto sig = rewriter.replaceOpWithNewOp<llhd::SignalOp>(
+        op, resultType, op.getNameAttr(), init);
+    if (initIsReal)
+      sig->setAttr("v80.init", rewriter.getUnitAttr());
     return success();
   }
 };
