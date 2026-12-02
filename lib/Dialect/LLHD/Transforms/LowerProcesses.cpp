@@ -70,7 +70,12 @@ void Lowering::lower() {
   // Simplify the execute op body region since disconnecting the control flow
   // loop through the wait op has potentially created unreachable blocks.
   IRRewriter rewriter(builder);
-  (void)simplifyRegions(rewriter, executeOp->getRegions());
+  // v80: no block merging. Merging structurally identical blocks turns the
+  // different branch conditions of the merged blocks into one select (a block
+  // argument), so every value forwarded through the merged block reads all of
+  // those conditions: a false combinational dependency after control-flow
+  // removal (snitch_icache l0_to_bypass in_valid -> arbiter -> in_ready loop).
+  (void)simplifyRegions(rewriter, executeOp->getRegions(), /*mergeBlocks=*/false);
 }
 
 /// Check that the process' entry block trivially joins a control flow loop
