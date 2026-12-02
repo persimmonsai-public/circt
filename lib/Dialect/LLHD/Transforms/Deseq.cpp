@@ -726,6 +726,26 @@ TruthTable Deseq::computeBoolean(OpResult value) {
     return result;
   }
 
+  // v80: `icmp ceq/eq %v, 1` / `icmp cne/ne %v, 1` on i1 (the x->0 condition
+  // form of a procedural if, gen3.l2i) is %v / !%v for the two-valued trigger
+  // analysis.
+  if (auto icmpOp = dyn_cast<comb::ICmpOp>(op)) {
+    APInt rhs;
+    if (icmpOp.getLhs().getType().isSignlessInteger(1) &&
+        matchPattern(icmpOp.getRhs(), m_ConstantInt(&rhs))) {
+      auto pred = icmpOp.getPredicate();
+      bool isEq = pred == comb::ICmpPredicate::eq ||
+                  pred == comb::ICmpPredicate::ceq;
+      bool isNe = pred == comb::ICmpPredicate::ne ||
+                  pred == comb::ICmpPredicate::cne;
+      if (isEq || isNe) {
+        TruthTable v = computeBoolean(Value(icmpOp.getLhs()));
+        bool invert = isEq != rhs.isOne();
+        return invert ? ~v : v;
+      }
+    }
+  }
+
   // Handle `comb.xor`.
   if (auto xorOp = dyn_cast<comb::XorOp>(op)) {
     auto result = getConstBoolean(false);

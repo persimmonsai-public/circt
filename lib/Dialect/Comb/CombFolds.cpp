@@ -1354,9 +1354,15 @@ static void canonicalizeXorIcmpTrue(XorOp op, unsigned icmpOperand,
   auto icmp = op.getOperand(icmpOperand).getDefiningOp<ICmpOp>();
   auto negatedPred = ICmpOp::getNegatedPredicate(icmp.getPredicate());
 
-  Value result =
+  auto newIcmp =
       ICmpOp::create(rewriter, icmp.getLoc(), negatedPred, icmp.getOperand(0),
                      icmp.getOperand(1), icmp.getTwoState());
+  // v80: keep the IEEE 1800 4-state provenance (case item compare, casez/casex
+  // wildcard kind, x->0 condition) across the inversion.
+  for (auto name : {"v80.case", "gen3.case", "gen3.l2i"})
+    if (auto attr = icmp->getAttr(name))
+      newIcmp->setAttr(name, attr);
+  Value result = newIcmp;
 
   // If the xor had other operands, rebuild it.
   if (op.getNumOperands() > 2) {
@@ -3182,6 +3188,12 @@ static void combineEqualityICmpWithXorOfConstant(ICmpOp cmpOp, XorOp xorOp,
 
 LogicalResult ICmpOp::canonicalize(ICmpOp op, PatternRewriter &rewriter) {
   if (isOpTriviallyRecursive(op))
+    return failure();
+  // v80: case item compares (`===`, casez, casex) and the x->0 condition form
+  // `icmp ceq %c, 1` of a procedural if / case carry 4-state meaning (an x
+  // operand gives a known 0) that the two-state rewrites below would drop.
+  if (op->hasAttr("v80.case") || op->hasAttr("gen3.case") ||
+      op->hasAttr("gen3.l2i"))
     return failure();
   APInt lhs, rhs;
 

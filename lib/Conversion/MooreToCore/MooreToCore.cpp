@@ -1926,7 +1926,61 @@ struct CaseXZEqOpConversion : public OpConversionPattern<SourceOp> {
       rhs = rewriter.createOrFold<comb::AndOp>(op.getLoc(), rhs, maskOp);
     }
 
-    rewriter.replaceOpWithNewOp<comb::ICmpOp>(op, ICmpPredicate::ceq, lhs, rhs);
+    auto cmp =
+        rewriter.replaceOpWithNewOp<comb::ICmpOp>(op, ICmpPredicate::ceq, lhs, rhs);
+    // v80: keep casez / casex distinct from `===` (IEEE 1800 12.5.1): the
+    // netlist frontend emits ICMP CEQZ (z on either side ignored) / CEQX (x or
+    // z on either side ignored) instead of an exact match.
+    cmp->setAttr("gen3.case", rewriter.getStringAttr(withoutX ? "z" : "x"));
+    return success();
+  }
+};
+
+// v80: `===` / `!==` (and case items, which ImportVerilog builds from
+// moore.case_eq) are exact 4-state compares: an x operand bit gives a known
+// result. Tag them so the two-state canonicalizations leave them alone.
+template <typename SourceOp, ICmpPredicate pred>
+struct CaseEqOpConversion : public OpConversionPattern<SourceOp> {
+  using OpConversionPattern<SourceOp>::OpConversionPattern;
+  using OpAdaptor = typename SourceOp::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(SourceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type resultType =
+        ConversionPattern::typeConverter->convertType(op.getResult().getType());
+    auto cmp = rewriter.replaceOpWithNewOp<comb::ICmpOp>(
+        op, resultType, pred, adaptor.getLhs(), adaptor.getRhs());
+    cmp->setAttr("v80.case", rewriter.getUnitAttr());
+    return success();
+  }
+};
+
+// v80: `moore.logic_to_int` maps x/z to 0 (IEEE 1800 6.24.1). The core
+// dialects are two-state, so the default lowering is a no-op and the x->0 is
+// lost: a procedural `if (c)` / case-item / loop condition then reaches the
+// netlist as a plain select that merges both arms when c is x, where IEEE 1800
+// 12.4 takes the else branch. A 1-bit conversion (every condition is one: the
+// frontend applies a bool cast first) becomes `comb.icmp ceq %v, 1
+// {gen3.l2i}`: a known 1 iff %v is exactly 1. Wider conversions (time and
+// string casts only) stay no-ops.
+struct LogicToIntOpConversion : public OpConversionPattern<LogicToIntOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(LogicToIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getInput();
+    auto intType = dyn_cast<IntegerType>(input.getType());
+    if (!intType || intType.getWidth() != 1) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    Value one = hw::ConstantOp::create(rewriter, op.getLoc(), APInt(1, 1));
+    auto cmp = comb::ICmpOp::create(rewriter, op.getLoc(), ICmpPredicate::ceq,
+                                    input, one);
+    cmp->setAttr("gen3.l2i", rewriter.getUnitAttr());
+    rewriter.replaceOp(op, cmp.getResult());
     return success();
   }
 };
@@ -3544,7 +3598,7 @@ static void populateOpConversion(ConversionPatternSet &patterns,
     ConversionOpConversion,
     BitcastConversion<PackedToSBVOp>,
     BitcastConversion<SBVToPackedOp>,
-    NoOpConversion<LogicToIntOp>,
+    LogicToIntOpConversion,
     NoOpConversion<IntToLogicOp>,
     NoOpConversion<ToBuiltinIntOp>,
     NoOpConversion<FromBuiltinIntOp>,
@@ -3624,8 +3678,8 @@ static void populateOpConversion(ConversionPatternSet &patterns,
     ICmpOpConversion<SgeOp, ICmpPredicate::sge>,
     ICmpOpConversion<EqOp, ICmpPredicate::eq>,
     ICmpOpConversion<NeOp, ICmpPredicate::ne>,
-    ICmpOpConversion<CaseEqOp, ICmpPredicate::ceq>,
-    ICmpOpConversion<CaseNeOp, ICmpPredicate::cne>,
+    CaseEqOpConversion<CaseEqOp, ICmpPredicate::ceq>,
+    CaseEqOpConversion<CaseNeOp, ICmpPredicate::cne>,
     ICmpOpConversion<WildcardEqOp, ICmpPredicate::weq>,
     ICmpOpConversion<WildcardNeOp, ICmpPredicate::wne>,
     FCmpOpConversion<NeRealOp, arith::CmpFPredicate::UNE>,

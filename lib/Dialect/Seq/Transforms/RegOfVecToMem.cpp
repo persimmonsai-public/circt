@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cstdlib>
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/Seq/SeqOps.h"
@@ -87,6 +88,14 @@ bool RegOfVecToMemPass::analyzeMemoryPattern(FirRegOp reg,
 
   // Check if register has array type
   if (!isArrayType(reg.getType()))
+    return false;
+
+  // v80: a seq.firmem has no reset, so turning a reset register array (fifo_v3
+  // `mem_q <= '0` under !rst_ni) into one drops the reset: the entries stay x
+  // after reset instead of 0 (IEEE 1800 x start; invisible from a 0 start).
+  // V80_REGOFVEC_DROP_RESET=1 restores the old conversion.
+  if ((reg.getReset() || reg.getPresetAttr()) &&
+      !std::getenv("V80_REGOFVEC_DROP_RESET"))
     return false;
 
   ArrayGetOp readAccess;

@@ -544,8 +544,17 @@ struct StmtVisitor {
     // but no default case, it indicates that the developer has intentionally
     // covered all known possible values. Hence, the last match block is
     // treated as the implicit "default" case.
+    // v80: not for a four-valued case expression. IEEE 1800 12.5: an x / z
+    // selector matches no item and, without a default, executes nothing (the
+    // assigned variables keep their values); `(* full_case *)` is a synthesis
+    // pragma that simulation ignores. Making the last item the default would
+    // run that item for an x selector.
+    const bool fourValuedSel = [&] {
+      auto ty = dyn_cast<moore::IntType>(caseExpr.getType());
+      return !ty || ty.getDomain() == Domain::FourValued;
+    }();
     if ((twoStateExhaustive || (hasFullCaseAttr && !caseStmt.defaultCase)) &&
-        lastMatchBlock &&
+        !fourValuedSel && lastMatchBlock &&
         caseStmt.condition == CaseStatementCondition::Normal) {
       mlir::cf::BranchOp::create(builder, loc, lastMatchBlock);
     } else {
