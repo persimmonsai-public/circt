@@ -1819,9 +1819,31 @@ void Promoter::resolveDefinitionValue(DriveNode *node) {
   auto value = inDef->getValueOrPlaceholder();
   value = unpackProjections(builder, value, projections);
 
+  // v80 (IEEE 1800 11.5.1): the MooreToCore "index known" enable of a
+  // procedural packed bit / part-select write (tagged v80.xsel) must gate the
+  // whole slot update, not just the field: the dynamic projection's
+  // shift-and-mask turns every bit x for an x index, so muxing the field alone
+  // would still write x into the whole vector.
+  auto isXselEnable = [](Value en) {
+    SmallVector<Value, 4> work{en};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      Operation *d = v.getDefiningOp();
+      if (!d)
+        continue;
+      if (d->hasAttr("v80.xsel"))
+        return true;
+      if (isa<comb::AndOp>(d))
+        work.append(d->operand_begin(), d->operand_end());
+    }
+    return false;
+  };
+  bool wholeMux = driveOp.getEnable() && !projections.empty() &&
+                  isXselEnable(driveOp.getEnable());
+
   // Update the value according to the drive.
   pruner.eraseLaterIfUnused(value);
-  if (!driveOp.getEnable())
+  if (!driveOp.getEnable() || wholeMux)
     value = driveOp.getValue();
   else
     value = builder.createOrFold<comb::MuxOp>(
@@ -1829,6 +1851,10 @@ void Promoter::resolveDefinitionValue(DriveNode *node) {
 
   // Inject the updated value into the aggregate.
   value = packProjections(builder, value, projections);
+  if (wholeMux)
+    value = builder.createOrFold<comb::MuxOp>(
+        driveOp.getLoc(), driveOp.getEnable(), value,
+        inDef->getValueOrPlaceholder());
 
   // Track the updated slot value in the drive's reaching def.
   if (node->def->valueIsPlaceholder) {

@@ -1174,6 +1174,10 @@ LogicalResult AndOp::canonicalize(AndOp op, PatternRewriter &rewriter) {
 OpFoldResult OrOp::fold(FoldAdaptor adaptor) {
   if (isOpTriviallyRecursive(*this))
     return {};
+  // v80: the 4-state "index known" test `i | ~i` (MooreToCore, IEEE 1800
+  // 11.5.1 x-index write) is all-ones only in two-state logic.
+  if ((*this)->hasAttr("v80.xsel"))
+    return {};
 
   auto value = APInt::getZero(cast<IntegerType>(getType()).getWidth());
   auto inputs = adaptor.getInputs();
@@ -1224,6 +1228,8 @@ OpFoldResult OrOp::fold(FoldAdaptor adaptor) {
 
 LogicalResult OrOp::canonicalize(OrOp op, PatternRewriter &rewriter) {
   if (isOpTriviallyRecursive(op))
+    return failure();
+  if (op->hasAttr("v80.xsel"))
     return failure();
 
   auto inputs = op.getInputs();
@@ -1359,7 +1365,7 @@ static void canonicalizeXorIcmpTrue(XorOp op, unsigned icmpOperand,
                      icmp.getOperand(1), icmp.getTwoState());
   // v80: keep the IEEE 1800 4-state provenance (case item compare, casez/casex
   // wildcard kind, x->0 condition) across the inversion.
-  for (auto name : {"v80.case", "gen3.case", "gen3.l2i"})
+  for (auto name : {"v80.case", "gen3.case", "gen3.l2i", "v80.xsel"})
     if (auto attr = icmp->getAttr(name))
       newIcmp->setAttr(name, attr);
   Value result = newIcmp;
@@ -3193,7 +3199,7 @@ LogicalResult ICmpOp::canonicalize(ICmpOp op, PatternRewriter &rewriter) {
   // `icmp ceq %c, 1` of a procedural if / case carry 4-state meaning (an x
   // operand gives a known 0) that the two-state rewrites below would drop.
   if (op->hasAttr("v80.case") || op->hasAttr("gen3.case") ||
-      op->hasAttr("gen3.l2i"))
+      op->hasAttr("gen3.l2i") || op->hasAttr("v80.xsel"))
     return failure();
   APInt lhs, rhs;
 

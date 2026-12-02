@@ -2465,8 +2465,75 @@ struct AssignOpConversion : public OpConversionPattern<OpTy> {
       delay = adaptor.getDelay();
     }
 
+    // v80 (IEEE 1800 11.5.1): a procedural write through a packed bit /
+    // part-select whose index has an x or z bit writes nothing. Without this
+    // the dynamic sig.extract becomes a shift-and-mask in Mem2Reg and an x
+    // index turns the whole vector x (stream_demux). Enable the drive only
+    // when every index bit is known: `icmp ceq (i | ~i), '1 {v80.xsel}` (an
+    // x/z bit of i gives x in i | ~i, so the case equality is a known 0).
+    // Continuous assigns keep the plain drive. V80_NO_XSEL_GUARD=1 turns it off.
+    Value enable;
+    if constexpr (std::is_same_v<OpTy, BlockingAssignOp> ||
+                  std::is_same_v<OpTy, NonBlockingAssignOp>) {
+      if (!std::getenv("V80_NO_XSEL_GUARD")) {
+        // Only when the Moore target goes through a packed dynamic select
+        // with a four-valued index (a two-state `int` index is never x).
+        bool fourValuedSel = false;
+        for (Value ref = op.getDst(); Operation *d = ref.getDefiningOp();) {
+          if (auto dyn = dyn_cast<DynExtractRefOp>(d)) {
+            auto inRef = dyn_cast<RefType>(dyn.getInput().getType());
+            auto idxTy = dyn_cast<IntType>(dyn.getLowBit().getType());
+            if (inRef && isa<IntType>(inRef.getNestedType()) && idxTy &&
+                idxTy.getDomain() == Domain::FourValued)
+              fourValuedSel = true;
+            ref = dyn.getInput();
+          } else if (auto e = dyn_cast<ExtractRefOp>(d)) {
+            ref = e.getInput();
+          } else if (auto e = dyn_cast<StructExtractRefOp>(d)) {
+            ref = e.getInput();
+          } else {
+            break;
+          }
+        }
+        // Guard every dynamic llhd.sig.extract index on the converted target
+        // (already converted: the select precedes the assignment).
+        for (Value ref = fourValuedSel ? adaptor.getDst() : Value{};
+             ref && ref.getDefiningOp();) {
+          Operation *d = ref.getDefiningOp();
+          if (auto ex = dyn_cast<llhd::SigExtractOp>(d)) {
+            Value idx = ex.getLowBit();
+            if (!idx.getDefiningOp<hw::ConstantOp>() &&
+                isa<IntegerType>(idx.getType())) {
+              Location loc = op.getLoc();
+              unsigned w = cast<IntegerType>(idx.getType()).getWidth();
+              Value ones = hw::ConstantOp::create(rewriter, loc,
+                                                  APInt::getAllOnes(w));
+              Value inv = comb::XorOp::create(rewriter, loc, idx, ones);
+              auto bothOp = comb::OrOp::create(rewriter, loc, idx, inv);
+              bothOp->setAttr("v80.xsel", rewriter.getUnitAttr());
+              Value both = bothOp.getResult();
+              auto known = comb::ICmpOp::create(rewriter, loc,
+                                                ICmpPredicate::ceq, both, ones);
+              known->setAttr("v80.xsel", rewriter.getUnitAttr());
+              Value k = known.getResult();
+              if (enable)
+                k = comb::AndOp::create(rewriter, loc, enable, k).getResult();
+              enable = k;
+            }
+            ref = ex.getInput();
+          } else if (auto e = dyn_cast<llhd::SigStructExtractOp>(d)) {
+            ref = e.getInput();
+          } else if (auto e = dyn_cast<llhd::SigArrayGetOp>(d)) {
+            ref = e.getInput();
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
     rewriter.replaceOpWithNewOp<llhd::DriveOp>(
-        op, adaptor.getDst(), adaptor.getSrc(), delay, Value{});
+        op, adaptor.getDst(), adaptor.getSrc(), delay, enable);
     return success();
   }
 };
