@@ -458,8 +458,18 @@ void CFRemover::run() {
           groupMembers[it - groupVals.begin()].push_back(&contribs[i]);
         }
       }
-      Value result = groupVals.front();
-      for (unsigned g = 1; g < groupVals.size(); ++g) {
+      // v80: the group carried on the most predecessor edges is the default
+      // (no select of its own); only the other k-1 groups' reach conditions are
+      // built, so the select never reads the decisions inside the default
+      // group's paths (axi_atop_filter: r_ready read r_valid through them).
+      unsigned dflt = 0;
+      for (unsigned g = 1; g < groupVals.size(); ++g)
+        if (groupMembers[g].size() > groupMembers[dflt].size())
+          dflt = g;
+      Value result = groupVals[dflt];
+      for (unsigned g = 0; g < groupVals.size(); ++g) {
+        if (g == dflt)
+          continue;
         Condition reach = groupReach(groupMembers[g]);
         if (reach.isTrue())
           result = groupVals[g];
