@@ -336,6 +336,9 @@ struct StmtVisitor {
     if (auto ty = dyn_cast<moore::IntType>(allConds.getType());
         ty && ty.getDomain() == Domain::FourValued) {
       allConds = moore::LogicToIntOp::create(builder, loc, allConds);
+      // v80: x->0 of a procedural if condition (IEEE 1800 12.4), see
+      // MooreToCore LogicToIntOpConversion. Loop conditions are not tagged.
+      allConds.getDefiningOp()->setAttr("v80.ifcond", builder.getUnitAttr());
     }
     allConds = moore::ToBuiltinIntOp::create(builder, loc, allConds);
 
@@ -472,6 +475,7 @@ struct StmtVisitor {
         if (auto ty = dyn_cast<moore::IntType>(cond.getType());
             ty && ty.getDomain() == Domain::FourValued) {
           cond = moore::LogicToIntOp::create(builder, loc, cond);
+          cond.getDefiningOp()->setAttr("v80.ifcond", builder.getUnitAttr());
         }
         cond = moore::ToBuiltinIntOp::create(builder, loc, cond);
 

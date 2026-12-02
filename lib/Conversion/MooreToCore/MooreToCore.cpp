@@ -1972,7 +1972,11 @@ struct LogicToIntOpConversion : public OpConversionPattern<LogicToIntOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getInput();
     auto intType = dyn_cast<IntegerType>(input.getType());
-    if (!intType || intType.getWidth() != 1) {
+    // Only procedural if / case-item conditions (tagged v80.ifcond by
+    // ImportVerilog): loop-exit conditions stay plain so llhd-unroll-loops
+    // still recognizes counted loops (an SRAM model's per-bit write-mask loop
+    // otherwise blocks memory inference).
+    if (!intType || intType.getWidth() != 1 || !op->hasAttr("v80.ifcond")) {
       rewriter.replaceOp(op, input);
       return success();
     }
