@@ -145,7 +145,10 @@ struct TruthTable {
   TruthTable &operator|=(const TruthTable &other);
   TruthTable &operator^=(const TruthTable &other);
 
-  bool operator==(const TruthTable &other) const { return bits == other.bits; }
+  // v80: a poison table has a 0-bit APInt; APInt == asserts on unequal widths.
+  bool operator==(const TruthTable &other) const {
+    return bits.getBitWidth() == other.bits.getBitWidth() && bits == other.bits;
+  }
   bool operator!=(const TruthTable &other) const { return !(*this == other); }
 
   /// Convert the truth table into its canonical disjunctive normal form.
